@@ -1,6 +1,6 @@
-# 按听众与时长组织学术汇报 · weekly-skill v2.3
+# 按听众与时长组织学术汇报 · weekly-skill v2.2
 
-v2.0 加入听众决策卡、讲稿累计时标、问答预留与逐条证据定位；v2.1 增加论证标题、来源编号可见性、过短讲稿提醒与旧表叠加拦截；v2.2 要求每条问答将回答主张绑定到引用原句；v2.3 修正合同校验、问答按句绑定、复合单位、来源漂移与图片分辨率检查。rehearsal 中 end 是计划累计秒数，estimated 是含停顿的估算，slack 为该页剩余秒数，不能代替实际试讲。下文"好效果"中的 v1.0/v1.1 记录是历史测试，不代表 v2.3 已验证；v2.3 的本地回归见文末。
+v2.0 加入听众决策卡、讲稿累计时标、问答预留与逐条证据定位；v2.1 增加论证标题、来源编号可见性、过短讲稿提醒与旧表叠加拦截；v2.2 要求每条问答将回答主张绑定到引用原句或 supports。rehearsal 中 end 是计划累计秒数，estimated 是含停顿的估算，slack 为该页剩余秒数，不能代替实际试讲。历史测试不代表 v2.2 已验证。
 
 ## 好任务
 
@@ -10,7 +10,7 @@ v2.0 加入听众决策卡、讲稿累计时标、问答预留与逐条证据定
 
 将目录作为一个技能加载，入口 `SKILL.md`。示例调用：“请根据给定全文、模板和原始演示，为系统组做两分钟四页组会报告，保留原始表号、讲者备注及证据映射，导出并检查。” 执行者是能读文件和运行 Python 的 Agent；脚本不替代阅读、论证、图像判断和最终合同填报。无需模型密钥或远程服务。
 
-环境：Python 3.10+，使用 PyPI 的 python-pptx、Pillow、PyMuPDF。实测 Python 3.12.10、python-pptx 1.0.2、Pillow 13.0.0、PyMuPDF 2.1。预装即用；自备环境可用 `python -m pip install python-pptx==1.0.2 Pillow PyMuPDF`，离线用预备轮包加 `--no-index --find-links 轮包目录`。渲染用 PATH 中的 LibreOffice（soffice），或 Windows 已安装桌面 PowerPoint 和 pywin32。优先用已有工具，缺失按入口的离线替代路径。扫描件可选系统 Poppler 和 Tesseract；须自行具备材料、软件与字体使用权。合同校验在装有 jsonschema 时做完整校验，缺失时退回结构检查（必需字段、类型、枚举、多余字段），不会因此阻断交付。脚本均为本项目编写，无外部代码下载步骤。
+环境：Python 3.10+，使用 PyPI 的 python-pptx、Pillow、PyMuPDF。实测 Python 3.12.10、python-pptx 1.0.2、Pillow 13.0.0、PyMuPDF 2.1。预装即用；自备环境可用 `python -m pip install python-pptx==1.0.2 Pillow PyMuPDF`，离线用预备轮包加 `--no-index --find-links 轮包目录`。渲染用 PATH 中的 LibreOffice（soffice），或 Windows 已安装桌面 PowerPoint 和 pywin32。优先用已有工具，缺失按入口的离线替代路径。扫描件可选系统 Poppler 和 Tesseract；须自行具备材料、软件与字体使用权。脚本均为本项目编写，无外部代码下载步骤。
 
 ### 最小可复现实例（虚构，非正式案例）
 
@@ -31,16 +31,14 @@ python "$S/check.py" "$S/example.json" out
 
 按 `SKILL.md` 的顺序，在 `/app/work` 解析 `/input`。inspect 生成 `index.json`、按物理页分开的 PDF 文本、演示结构及关系清单。直接阅读其他材料。`example.json` 同时是可改写的大纲模板；路径相对执行目录或用绝对路径。以下约定仅供脚本使用，不覆盖实际合同。
 
-- 顶层 `case_id, audience, base, name, count, seconds, slides` 分别是标识、听众、模板或起始稿、输出基名（不含后缀）、本次计划页数、总秒数上限与有序页稿。上限题先在允许区间内选实际页数。每页有 `seconds, refs, change`，填 `notes` 写入备注，否则旧页保留原备注；必填 `question, claim, strength, uncertainty`。每条 `qa` 另需 `claim`，取原文完整句或分句，回答复述该短句再给边界。每条引用都填 `supports` 说明对应关系，仅有此字段不能证明主张。
+- 顶层 `case_id, audience, base, name, count, seconds, slides` 分别是标识、听众、模板或起始稿、输出基名（不含后缀）、本次计划页数、总秒数上限与有序页稿。上限题先在允许区间内选实际页数。每页有 `seconds, refs, change`，填 `notes` 写入备注，否则旧页保留原备注（保留的旧备注同样参与讲稿计时）；可填 `claim, uncertainty, conclusion_page`。每条 `refs` 必填 `kind`（证据性质）和 `condition`（适用条件）。每条 `qa` 另需 `claim`，且必须取自引用原句的完整分句或 `supports` 短语；检查器核对 claim 出处、回答与证据方向冲突、回答/边界中的数字与图表编号是否超出引用。
 - `mode=new`：按 `master`（默认 0）、`layout` 的零基序号创建，并按 `slots` 中真实占位符 idx 填充，不拷贝母版示例页。需保留现成样式页时可用 `old`。`mode=edit`：按 1 起算的 `old` 复用原页，`replace` 按形状 id 改文本；可插新版式页。未列旧页须在顶层 `drop` 逐页说明，例如 `{"4":"重复背景，已并入第二页"}`。`mode=adapt`：以目标模板为 base，`from` 写 `旧稿.pptx#2`，核查原稿和页码；由 Agent 选择重组的内容，不会自动复制跨文件的复杂对象。
 - `slots`、`replace` 值可为字符串或含 `text` 及可选 `pt, rect` 的对象。`boxes` 中每项提供 `rect` 和 `text`、矩形数组 `table` 或 `image` 路径之一；`rect` 是归一化左、上、宽、高。独立图片等比放置；检查字号、表头和留白；不要把母版装饰重画到页上。替换保留段落及首文字片段样式，不保证混排、链接和域。特殊对象需另行按任务处理。
 - `refs` 为可复用证据表，每条含 `file, page, loc, quote`，即原文件、1 起算物理页、章节/图表面板、短原句。可加 `supports, kind, condition` 明确支持哪句话、证据性质和条件。自动回查支持 PDF 和 UTF-8 文本（换页符分页）；其他格式须保留原件定位并人工核对。`bindings` 为可选数组，`ref` 是从 1 开始的引用序号，`pair` 是引文和可见段落或表格同行中连续的组名及量值。翻译或跨列另行复核。
 - 在新目录构建，避免混入上次导出。构建拒绝超页、超时和未说明的局改删页。核验非零时读 `issues` 并回看原件；图表编号、常见单位、文字回读和矩形相交只是筛查，不覆盖全部复合单位、旋转、图片内文字和语义。加密无授权、字体替换、误报、缺页、无法渲染等均按实际标注。不要用 PDF 成功导出代替投影及跨机测试。
-- 最终按案例 `output_contract` **逐键、逐类型** 写 `/app/output/result.json`（含真实 case_id、结果、可回查路径、状态、未知项、改动），并在提交前用 `python "$S/check.py" contract case.json result.json` 核对缺失字段、嵌套字段、枚举和类型；该命令在缺 jsonschema 时退回结构检查。内部报告不是合同，严格文件清单下先在工作目录核验再只交允许项；不确定合同字段时不猜。
+- 最终按案例 `output_contract` **逐键、逐类型** 写 `/app/output/result.json`，并用 `python "$S/check.py" --result /input/case.json /app/work/draft-result.json /app/output` 核验后原子写入；校验失败不覆盖上一次有效结果。合同支持 JSON Schema（type=object+properties）、顶层必填键列表（字符串数组）和嵌套样例（值可为类型标签字符串），含 `$ref` 或无法识别的合同一律拒绝，不猜字段。内部报告不是合同，严格文件清单下先在工作目录核验再只交允许项。
 
 ## 好效果
-
-### 历史记录（v1.1 时代，未随 v2.3 重跑）
 
 本地离线、虚构材料，PowerPoint 12.0 实际导出。新建、局改、宽屏迁移各 3 页；原生对象、备注、导出文字和缩略图均检查。局改只缩短第 3 页标题，前两页的渲染 PNG 哈希保持一致。独立布局检查器不能直接解析继承坐标，分析副本展开位置后复核，原文件未改动。
 
@@ -50,13 +48,6 @@ python "$S/check.py" "$S/example.json" out
 |表 A 错引为表 B、文本框压表|漏报|均报警|
 
 另测 v1.1：绑定的两组数值对调后定位两行；超页、超时、无理由漏页、迁移页不存在被拒绝。只证明上述样例的脚本行为，没有运行官方案例、基础 Agent 对照或 Linux 渲染，不主张平台得分或效率增益。
-
-### v2.3 本地回归（虚构合成材料，非平台案例）
-
-- 三个不同学科的合成案例（组会 mm、答辩 °C、评审 %）分别跑通新建、只改文字的局改、宽屏迁移；错配组值、越界问答引用、超时计划、路径穿越文件名、迁移源页不存在均被拒绝。
-- 边界与异常：schema 形式合同（枚举、必需字段、嵌套类型）、并列比较问答、保守回答不误报、来源文件事后被改动、渲染器故障、导出超时、损坏包、缺图、低分辨率图、正常分辨率图不误报、图片与文字重叠、PDF 抽取与合同命令行入口。
-- 随附 example.json 端到端生成 4 页、PowerPoint 12.0 实际导出 PDF 与逐页 PNG，检查 issues 为空。
-- 未运行官方 3 案例、DeepSeek Harness 对照、Linux/LibreOffice 渲染与真实字体/公式迁移；不主张平台得分或效率增益。
 
 ### 版本与维护
 

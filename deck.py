@@ -28,6 +28,10 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def plan_hash(plan):
+    return hashlib.sha256(json.dumps(plan, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+
+
 def geometry(sh, prs):
     return [round(x / size, 5) if x is not None else None for x, size in zip(
         (sh.left, sh.top, sh.width, sh.height), (prs.slide_width, prs.slide_height) * 2)]
@@ -150,8 +154,6 @@ def add_box(sl, spec, prs):
 
 def build(plan, out):
     out.mkdir(parents=True, exist_ok=True)
-    if not plan['name'].strip() or re.search(r'[/\\:]|^\.{1,2}$', plan['name']):
-        raise ValueError('输出基名不得带路径')
     prs = Presentation(plan['base'])
     pages = plan['slides']
     if not pages or len(pages) != plan['count']:
@@ -181,11 +183,12 @@ def build(plan, out):
     for n, page in enumerate(pages, 1):
         if not page['refs'] or not page['change'].strip():
             raise ValueError(f'第 {n} 页缺少来源或修改说明')
+        if 'old' in page and not 1 <= page['old'] <= len(old):
+            raise ValueError(f'无此原页 {page["old"]}')
         note = page.get('notes', '')
-        if 'old' in page and 'notes' not in page and 1 <= page['old'] <= len(old):
-            prior = old[page['old']-1]
-            if prior.has_notes_slide and prior.notes_slide.notes_text_frame:
-                note = prior.notes_slide.notes_text_frame.text
+        if 'old' in page and 'notes' not in page:
+            inherited = old[page['old']-1]
+            note = inherited.notes_slide.notes_text_frame.text if inherited.has_notes_slide and inherited.notes_slide.notes_text_frame else ''
         estimate = math.ceil(len(re.findall(r'[\u3400-\u9fff]', note))/4 +
                              len(re.findall(r'[A-Za-z]+|\d+', note))*60/130 + page.get('pause', 0))
         if estimate > page['seconds']:
@@ -223,7 +226,8 @@ def build(plan, out):
     if target.resolve() == Path(plan['base']).resolve():
         raise ValueError('禁止覆盖输入')
     prs.save(str(target))
-    proof = dict(case_id=plan['case_id'], audience=plan['audience'], base=plan['base'],
+    proof = dict(case_id=plan['case_id'], plan_hash=plan_hash(plan), audience=plan['audience'], base=plan['base'],
+                 decision=dict(page=plan.get('conclusion_page', len(pages)), answer=pages[-1]['claim'], goal=plan.get('goal')),
                  mode=mode, origins=origins, drop=plan.get('drop', {}),
                  seconds=sum(p['seconds'] for p in pages), budget=plan['seconds'],
                  base_hash=digest(plan['base']), output_hash=digest(target),
@@ -235,6 +239,10 @@ def build(plan, out):
             title=sl.shapes.title.text if sl.shapes.title is not None else page.get('claim', ''),
             notes=sl.notes_slide.notes_text_frame.text if sl.has_notes_slide and sl.notes_slide.notes_text_frame else '',
             **{k:page[k] for k in ('seconds','refs','change','from','old','uncertainty','claim') if k in page}))
+    conclusion_page = plan.get('conclusion_page', len(pages))
+    if type(conclusion_page) is not int or not 1 <= conclusion_page <= len(pages):
+        raise ValueError('结论页须位于实际页数范围内')
+    proof['qa_index'] = [dict(page=row['page'], loc=qa.get('loc', spec.get('refs', [{}])[qa.get('ref',1)-1].get('loc','')) if type(qa.get('ref',1)) is int and 1 <= qa.get('ref',1) <= len(spec.get('refs',[])) else '', **qa) for spec, row in zip(pages, proof['slides']) for qa in spec.get('qa', [])]
     end = 0
     proof.update(goal=plan.get('goal'), reserve=plan.get('reserve', 0), talk_budget=plan['seconds']-plan.get('reserve', 0), rehearsal=[])
     for spec, row in zip(pages, proof['slides']):
@@ -245,10 +253,6 @@ def build(plan, out):
         row.update({k:spec.get(k) for k in ('claim','question','strength','uncertainty','qa')})
         proof['rehearsal'].append(dict(page=row['page'], end=end, estimated=estimate,
                                        slack=spec['seconds']-estimate))
-    sources = {str(ref['file']) for page in pages for ref in page['refs']}
-    sources.update(str(box['image']) for page in pages for box in page.get('boxes', []) if 'image' in box)
-    proof['source_hashes'] = {path: digest(path) if Path(path).is_file() else None for path in sorted(sources)}
-    proof['plan_hash'] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     save(out / 'evidence.json', proof)
     print(target)
 
