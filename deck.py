@@ -150,6 +150,8 @@ def add_box(sl, spec, prs):
 
 def build(plan, out):
     out.mkdir(parents=True, exist_ok=True)
+    if not plan['name'].strip() or re.search(r'[/\\:]|^\.{1,2}$', plan['name']):
+        raise ValueError('输出基名不得带路径')
     prs = Presentation(plan['base'])
     pages = plan['slides']
     if not pages or len(pages) != plan['count']:
@@ -180,6 +182,10 @@ def build(plan, out):
         if not page['refs'] or not page['change'].strip():
             raise ValueError(f'第 {n} 页缺少来源或修改说明')
         note = page.get('notes', '')
+        if 'old' in page and 'notes' not in page and 1 <= page['old'] <= len(old):
+            prior = old[page['old']-1]
+            if prior.has_notes_slide and prior.notes_slide.notes_text_frame:
+                note = prior.notes_slide.notes_text_frame.text
         estimate = math.ceil(len(re.findall(r'[\u3400-\u9fff]', note))/4 +
                              len(re.findall(r'[A-Za-z]+|\d+', note))*60/130 + page.get('pause', 0))
         if estimate > page['seconds']:
@@ -236,9 +242,13 @@ def build(plan, out):
         note = row['notes']
         estimate = math.ceil(len(re.findall(r'[\u3400-\u9fff]', note))/4 +
                              len(re.findall(r'[A-Za-z]+|\d+', note))*60/130 + spec.get('pause', 0))
-        row.update({k:spec.get(k) for k in ('question','strength','qa')})
+        row.update({k:spec.get(k) for k in ('claim','question','strength','uncertainty','qa')})
         proof['rehearsal'].append(dict(page=row['page'], end=end, estimated=estimate,
                                        slack=spec['seconds']-estimate))
+    sources = {str(ref['file']) for page in pages for ref in page['refs']}
+    sources.update(str(box['image']) for page in pages for box in page.get('boxes', []) if 'image' in box)
+    proof['source_hashes'] = {path: digest(path) if Path(path).is_file() else None for path in sorted(sources)}
+    proof['plan_hash'] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     save(out / 'evidence.json', proof)
     print(target)
 

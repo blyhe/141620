@@ -27,8 +27,142 @@ def labels(s):
 
 def numbers(s):
     text = unicodedata.normalize('NFKC', LABEL.sub(' ', s)).replace('−','-')
-    tokens = re.findall(r'[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?(?:\s*(?:%|‰|°C|[μmknMG]?Hz|[μmkn]?g|[μmkn]?m|[μmn]?s|[μmn]?L|[kM]?Pa|[mμ]?V|[mμ]?A|[kmM]?W|秒|小时|毫秒|分钟|人|例)(?![a-zA-Z]))?', text)
+    tokens = re.findall(r'[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?(?:\s*(?:%|‰|°C|[μmkn]?(?:g|mol)\s*/\s*(?:mL|L|kg)|[μmkn]?m\s*/\s*s|[μmknMG]?Hz|[μmkn]?g|[μmkn]?m|[μmn]?s|[μmn]?L|[kM]?Pa|[mμ]?V|[mμ]?A|[kmM]?W|秒|小时|毫秒|分钟|人|例)(?![a-zA-Z]))?', text)
     return [norm(v) for v in tokens]
+
+
+def validate_result(case, result):
+    errors = []
+    if not isinstance(result, dict) or not isinstance(case, dict) or not case.get('output_contract'):
+        return ['缺少有效合同或结果对象']
+    if case.get('case_id') in (None, '') or result.get('case_id') != case.get('case_id'):
+        errors.append('case_id 不匹配')
+
+    schema = case['output_contract']
+    if not isinstance(schema, dict):
+        return ['合同格式无法识别，需对照原文核验']
+    if schema.get('type') == 'object' or isinstance(schema.get('properties'), dict):
+        if re.search(r'"\$(?:dynamicRef|ref|recursiveRef)"\s*:\s*"(?!#)', json.dumps(schema)):
+            return ['含外部引用，离线不解析，请人工核验']
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:
+            pass  # 缺少 jsonschema 时退回下方结构检查，不阻断合法交付
+        else:
+            try:
+                Draft202012Validator.check_schema(schema)
+                payload = dict(result)
+                if 'case_id' not in schema.get('properties', {}) and 'case_id' not in schema.get('required', []):
+                    payload.pop('case_id', None)
+                errors.extend(f'{e.json_path}: {e.message}' for e in Draft202012Validator(schema).iter_errors(payload))
+            except Exception as exc:
+                errors.append(f'合同解析失败，需人工核验：{exc}')
+            return errors
+
+    def walk(contract, value, prefix=''):
+        # 无 jsonschema 时的退回路径：只含 enum/const 的属性也要按取值校验，不能当成对象。
+        if isinstance(contract, dict) and 'type' not in contract and ('enum' in contract or 'const' in contract):
+            if 'enum' in contract and value not in contract['enum']:
+                errors.append(f'{prefix or "result"} 不在枚举范围内')
+            if 'const' in contract and value != contract['const']:
+                errors.append(f'{prefix or "result"} 应等于 {contract["const"]!r}')
+            return
+        if isinstance(contract, dict) and 'type' in contract and isinstance(contract['type'], str):
+            kind = contract['type']
+            types = {'object': dict, 'array': list, 'string': str, 'boolean': bool}
+            if kind in types and (not isinstance(value, types[kind]) or kind == 'boolean' and type(value) is not bool):
+                errors.append(f'{prefix or "result"} 类型应为 {kind}')
+                return
+            if kind == 'integer' and type(value) is not int:
+                errors.append(f'{prefix or "result"} 类型应为 integer')
+                return
+            if kind == 'number' and type(value) not in (int, float):
+                errors.append(f'{prefix or "result"} 类型应为 number')
+                return
+            if 'enum' in contract and value not in contract['enum']:
+                errors.append(f'{prefix or "result"} 不在枚举范围内')
+            if kind == 'object':
+                props = contract.get('properties', {})
+                for key in contract.get('required', []):
+                    if key not in value:
+                        errors.append(f'缺少 output_contract 字段: {prefix+"." if prefix else ""}{key}')
+                for key, spec in props.items():
+                    if key in value:
+                        walk(spec, value[key], f'{prefix+"." if prefix else ""}{key}')
+                if contract.get('additionalProperties') is False:
+                    extras = set(value) - set(props) - ({'case_id'} if not prefix else set())
+                    if extras:
+                        errors.append(f'{prefix or "result"} 含未声明字段: {sorted(extras)}')
+            if kind == 'array' and 'items' in contract:
+                for index, item in enumerate(value):
+                    walk(contract['items'], item, f'{prefix}[{index}]')
+            return
+        if isinstance(contract, dict):
+            if not isinstance(value, dict):
+                errors.append(f'{prefix or "result"} 类型应为 object')
+                return
+            for key, expected in contract.items():
+                path = f'{prefix}.{key}' if prefix else key
+                if key not in value:
+                    errors.append(f'缺少 output_contract 字段: {path}')
+                else:
+                    walk(expected, value[key], path)
+            extras = set(value) - set(contract) - ({'case_id'} if not prefix else set())
+            if extras:
+                errors.append(f'{prefix} 含未声明字段: {sorted(extras)}')
+        elif isinstance(contract, list):
+            if not isinstance(value, list):
+                errors.append(f'{prefix} 类型应为 array')
+            elif contract:
+                for index, item in enumerate(value):
+                    walk(contract[0], item, f'{prefix}[{index}]')
+        elif contract is None:
+            if value is not None:
+                errors.append(f'{prefix} 类型应为 null')
+        elif isinstance(contract, bool):
+            if not isinstance(value, bool):
+                errors.append(f'{prefix} 类型应为 boolean')
+        elif isinstance(contract, int):
+            if type(value) is not int:
+                errors.append(f'{prefix} 类型应为 integer')
+        elif isinstance(contract, float):
+            if type(value) not in (int, float):
+                errors.append(f'{prefix} 类型应为 number')
+        elif isinstance(contract, str) and not isinstance(value, str):
+            errors.append(f'{prefix} 类型应为 string')
+
+    walk(case.get('output_contract', {}), result)
+    return errors
+
+
+def audit_qa(qa, refs):
+    errors = []
+    for item in qa:
+        idx = item.get('ref')
+        if type(idx) is not int or not 1 <= idx <= len(refs) or not all(item.get(k) for k in ('q','a','limit')):
+            errors.append('问答缺项或引用越界')
+            continue
+        ref = refs[idx-1]
+        quote = norm(ref.get('quote', '').rstrip('。！？!?；;'))
+        claim = norm(item.get('claim', '')).rstrip('。！？!?；;')
+        answer = norm(item['a'])
+        uncertain = re.fullmatch(r'(?:无法|不能)(?:据此)?(?:判断|确定|推断)(?:方向|因果|因果关系|差异是否稳定)?[。.]?', answer)
+        pairs = re.split(r'(?<!\d),|,(?!\d)', claim)
+        comparison = len(pairs) == 2 and claim in quote and all(numbers(part) for part in pairs) and answer.rstrip('.') == 'exceeds'.join(pairs)
+        if comparison:
+            values = [re.fullmatch(r'([+-]?\d+(?:\.\d+)?)(.*)', numbers(part)[0]) for part in pairs]
+            comparison = all(values) and values[0][2] == values[1][2] and float(values[0][1]) > float(values[1][1])
+        if not comparison and (not claim or claim not in (set(re.split(r'[。;]|(?<!\d),|,(?!\d)', quote)) | {quote}) or (claim not in answer and not uncertain)):
+            errors.append('问答主张与回答或所引证据不一致')
+        if set(numbers(item['a'])) - set(numbers(ref.get('quote', ''))):
+            errors.append('问答量值未获所引证据支持')
+        if labels(item['a']) - labels(ref.get('quote', '')):
+            errors.append('问答图表编号未获所引证据支持')
+        if item.get('limit', '').strip() in ('', '未知', '无'):
+            errors.append('问答未说明回答边界')
+        if re.search('未测量|仅观察相关性|无法判断', claim) and re.search('已证明|必然|一定有效', answer):
+            errors.append('问答结论强度与原文冲突')
+    return errors
 
 
 def excerpt(ref):
@@ -83,6 +217,10 @@ def check(plan, out):
     evidence = json.loads((out/'evidence.json').read_text(encoding='utf-8'))
     if evidence['output_hash'] != report['sha256'] or evidence['base_hash'] != digest(plan['base']):
         errors.append('演示或模板与证据版本不符，需重新建立映射')
+    for path, recorded in evidence.get('source_hashes', {}).items():
+        current = digest(Path(path)) if Path(path).is_file() else None
+        if current != recorded:
+            errors.append(f'来源文件与生成时不一致，需重新核验：{path}')
     if len(prs.slides) != plan['count']:
         errors.append('源稿页数错误')
     if not plan.get('goal') or not plan['audience'] or not any(p.get('qa') for p in plan['slides']):
@@ -103,12 +241,8 @@ def check(plan, out):
         for key in ('claim','question','strength','uncertainty'):
             if not spec.get(key):
                 errors.append([n,'遗漏页级字段',key])
-        for qa in spec.get('qa', []):
-            idx = qa.get('ref')
-            if type(idx) is not int or not 1 <= idx <= len(spec['refs']) or not all(qa.get(k) for k in ('q','a','limit')):
-                errors.append([n,'问答缺项或引用越界'])
-            elif set(numbers(qa['a'])) - set(numbers(spec['refs'][idx-1]['quote'])):
-                errors.append([n,'问答量值未获所引证据支持'])
+        for qa_error in audit_qa(spec.get('qa', []), spec['refs']):
+            errors.append([n, qa_error])
         support = []
         cited = set()
         for ref in spec['refs']:
@@ -158,7 +292,16 @@ def check(plan, out):
             if None in (x,y,w,h) or min(x,y)<0 or min(w,h)<=0 or max(x+w,y+h)>1.0001:
                 errors.append([n,'尺寸或边界异常',s.name])
                 continue
-            if s.has_text_frame and not s.text.strip():
+            if int(s.shape_type) == 13:
+                try:
+                    px, py = s.image.size
+                except Exception:
+                    errors.append([n,'图片分辨率无法读取',s.name])
+                else:
+                    # 按 96 dpi 折算显示尺寸：原图像素不足以覆盖显示面积即视为放大。
+                    if min(px, py) < 200 or px * 914400 < s.width * 96 or py * 914400 < s.height * 96:
+                        errors.append([n,'图片分辨率不足',s.name,f'{px}x{py}px'])
+            elif s.has_text_frame and not s.text.strip():
                 continue
             for name,a,b,c,d in bounds:
                 dx = min(a+c,x+w)-max(a,x)
@@ -196,4 +339,8 @@ def check(plan, out):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['contract']:
+        issues = validate_result(*(json.loads(Path(p).read_text(encoding='utf-8-sig')) for p in sys.argv[2:4]))
+        print(json.dumps(issues, ensure_ascii=False))
+        sys.exit(int(bool(issues)))
     sys.exit(check(json.loads(Path(sys.argv[1]).read_text(encoding='utf-8-sig')), Path(sys.argv[2])))
