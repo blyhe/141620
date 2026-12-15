@@ -7,7 +7,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from deck import Presentation, digest, geometry, pdf_lib, save
+from deck import Presentation, digest, geometry, pdf_lib, save, plan_hash
 
 
 def norm(s):
@@ -143,16 +143,26 @@ def audit_qa(qa, refs):
             errors.append('问答缺项或引用越界')
             continue
         ref = refs[idx-1]
-        quote = norm(ref.get('quote', '').rstrip('。！？!?；;'))
-        claim = norm(item.get('claim', '')).rstrip('。！？!?；;')
+        quote = norm(ref.get('quote', '')).rstrip('.。!?;')
+        claim = norm(item.get('claim', '')).rstrip('.。!?;')
         answer = norm(item['a'])
+        clauses = re.split(r'[。!?;]|(?<!\d),|,(?!\d)|\.(?!\d)', quote)
+        claim_supported = bool(claim) and (claim == quote or claim in clauses)
         uncertain = re.fullmatch(r'(?:无法|不能)(?:据此)?(?:判断|确定|推断)(?:方向|因果|因果关系|差异是否稳定)?[。.]?', answer)
+        if re.search(r'相关|关联|associat|correlat', claim, re.I):
+            # 仅筛查明确的反转与因果断言，不把“不能证明因果”当成肯定句。
+            for part in re.split(r'[，,。;；!?]|\.(?!\d)', item['a']):
+                if re.search(r'不能|无法|不足以|不代表|不意味着|不能据此|\b(?:not|cannot|never)\s+(?:prove|establish|imply|show)\b', part, re.I):
+                    continue
+                if re.search(r'(?:证明|证实|确定).{0,16}(?:导致|因果)|\b(?:proves?|establishes?)\b.{0,50}\b(?:caused|causes|causation|causality|causal)\b', part, re.I) or (not re.search('notassociated|无关|不相关|无关联', claim, re.I) and re.search(r'\bnot associated\b|并不相关|毫无关联', part, re.I)):
+                    errors.append('问答可能把相关性改为因果或否定关联，请复核')
+                    break
         pairs = re.split(r'(?<!\d),|,(?!\d)', claim)
         comparison = len(pairs) == 2 and claim in quote and all(numbers(part) for part in pairs) and answer.rstrip('.') == 'exceeds'.join(pairs)
         if comparison:
             values = [re.fullmatch(r'([+-]?\d+(?:\.\d+)?)(.*)', numbers(part)[0]) for part in pairs]
             comparison = all(values) and values[0][2] == values[1][2] and float(values[0][1]) > float(values[1][1])
-        if not comparison and (not claim or claim not in (set(re.split(r'[。;]|(?<!\d),|,(?!\d)', quote)) | {quote}) or (claim not in answer and not uncertain)):
+        if not comparison and (not claim_supported or (claim not in answer and not uncertain)):
             errors.append('问答主张与回答或所引证据不一致')
         if set(numbers(item['a'])) - set(numbers(ref.get('quote', ''))):
             errors.append('问答量值未获所引证据支持')
@@ -217,6 +227,8 @@ def check(plan, out):
     evidence = json.loads((out/'evidence.json').read_text(encoding='utf-8'))
     if evidence['output_hash'] != report['sha256'] or evidence['base_hash'] != digest(plan['base']):
         errors.append('演示或模板与证据版本不符，需重新建立映射')
+    if evidence.get('plan_hash') != plan_hash(plan):
+        errors.append('计划与生成版本不符，请按当前计划重新构建')
     for path, recorded in evidence.get('source_hashes', {}).items():
         current = digest(Path(path)) if Path(path).is_file() else None
         if current != recorded:

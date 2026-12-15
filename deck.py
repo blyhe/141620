@@ -148,6 +148,26 @@ def add_box(sl, spec, prs):
         sh.name = spec['name']
 
 
+def plan_hash(plan):
+    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+
+
+def timing(pages, old=()):
+    rows = []
+    end = 0
+    for n, page in enumerate(pages, 1):
+        note = page.get('notes', '')
+        if 'old' in page and 'notes' not in page and 1 <= page['old'] <= len(old):
+            prior = old[page['old']-1]
+            if prior.has_notes_slide and prior.notes_slide.notes_text_frame:
+                note = prior.notes_slide.notes_text_frame.text
+        estimate = math.ceil(len(re.findall(r'[\u3400-\u9fff]', note))/4 +
+                             len(re.findall(r'[A-Za-z]+|\d+', note))*60/130 + page.get('pause', 0))
+        end += page['seconds']
+        rows.append(dict(page=n, end=end, estimated=estimate, slack=page['seconds']-estimate))
+    return rows
+
+
 def build(plan, out):
     out.mkdir(parents=True, exist_ok=True)
     if not plan['name'].strip() or re.search(r'[/\\:]|^\.{1,2}$', plan['name']):
@@ -160,6 +180,10 @@ def build(plan, out):
     if reserve < 0 or any(p['seconds'] <= 0 or p.get('pause', 0) < 0 for p in pages) or sum(p['seconds'] for p in pages) + reserve > plan['seconds']:
         raise ValueError('超时或未分配讲解时间')
     old = list(prs.slides)
+    rehearsal = timing(pages, old)
+    overruns = [f"第 {r['page']} 页超 {-r['slack']} 秒" for r in rehearsal if r['slack'] < 0]
+    if overruns:
+        raise ValueError('讲稿估算超时：' + '；'.join(overruns))
     order = []
     mode = plan.get('mode') or ('adapt' if any('from' in p for p in pages) else 'edit' if any('old' in p for p in pages) else 'new')
     if mode not in ('new','edit','adapt'):
@@ -181,15 +205,6 @@ def build(plan, out):
     for n, page in enumerate(pages, 1):
         if not page['refs'] or not page['change'].strip():
             raise ValueError(f'第 {n} 页缺少来源或修改说明')
-        note = page.get('notes', '')
-        if 'old' in page and 'notes' not in page and 1 <= page['old'] <= len(old):
-            prior = old[page['old']-1]
-            if prior.has_notes_slide and prior.notes_slide.notes_text_frame:
-                note = prior.notes_slide.notes_text_frame.text
-        estimate = math.ceil(len(re.findall(r'[\u3400-\u9fff]', note))/4 +
-                             len(re.findall(r'[A-Za-z]+|\d+', note))*60/130 + page.get('pause', 0))
-        if estimate > page['seconds']:
-            raise ValueError(f'第 {n} 页讲稿估算 {estimate} 秒，大于分配的 {page["seconds"]} 秒')
         if 'old' in page:
             if not 1 <= page['old'] <= len(old):
                 raise ValueError(f'无此原页 {page["old"]}')
@@ -235,20 +250,18 @@ def build(plan, out):
             title=sl.shapes.title.text if sl.shapes.title is not None else page.get('claim', ''),
             notes=sl.notes_slide.notes_text_frame.text if sl.has_notes_slide and sl.notes_slide.notes_text_frame else '',
             **{k:page[k] for k in ('seconds','refs','change','from','old','uncertainty','claim') if k in page}))
-    end = 0
-    proof.update(goal=plan.get('goal'), reserve=plan.get('reserve', 0), talk_budget=plan['seconds']-plan.get('reserve', 0), rehearsal=[])
+    proof.update(goal=plan.get('goal'), reserve=reserve, talk_budget=plan['seconds']-reserve, rehearsal=rehearsal, qa_index=[])
     for spec, row in zip(pages, proof['slides']):
-        end += spec['seconds']
-        note = row['notes']
-        estimate = math.ceil(len(re.findall(r'[\u3400-\u9fff]', note))/4 +
-                             len(re.findall(r'[A-Za-z]+|\d+', note))*60/130 + spec.get('pause', 0))
         row.update({k:spec.get(k) for k in ('claim','question','strength','uncertainty','qa')})
-        proof['rehearsal'].append(dict(page=row['page'], end=end, estimated=estimate,
-                                       slack=spec['seconds']-estimate))
+        for qa in spec.get('qa', []):
+            idx = qa.get('ref')
+            ref = spec['refs'][idx-1] if type(idx) is int and 1 <= idx <= len(spec['refs']) else None
+            proof['qa_index'].append(dict(page=row['page'], title=row['title'], question=qa.get('q'),
+                                          answer=qa.get('a'), limit=qa.get('limit'), source=ref))
     sources = {str(ref['file']) for page in pages for ref in page['refs']}
     sources.update(str(box['image']) for page in pages for box in page.get('boxes', []) if 'image' in box)
     proof['source_hashes'] = {path: digest(path) if Path(path).is_file() else None for path in sorted(sources)}
-    proof['plan_hash'] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    proof['plan_hash'] = plan_hash(plan)
     save(out / 'evidence.json', proof)
     print(target)
 
